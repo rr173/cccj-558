@@ -15,3 +15,7 @@ class InvalidSignature(Error):
 
 class InvalidVirtualDisk(Error):
     pass
+
+
+class VHDXRebaseError(InvalidVirtualDisk):
+    """Raised when rebasing a differencing VHDX onto a new parent fails."""

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import logging
 import os
+import tempfile
+import uuid
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, Final
@@ -26,13 +28,17 @@ from dissect.hypervisor.disk.c_vhdx import (
     VIRTUAL_DISK_SIZE_GUID,
     c_vhdx,
 )
-from dissect.hypervisor.exceptions import InvalidSignature, InvalidVirtualDisk
+from dissect.hypervisor.exceptions import InvalidSignature, InvalidVirtualDisk, VHDXRebaseError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 log = logging.getLogger(__name__)
 log.setLevel(os.getenv("DISSECT_LOG_VHDX", "CRITICAL"))
+
+# A parent locator stores the parent's virtual disk id under this key so that the
+# identity of the parent can be verified when a differencing disk is opened.
+PARENT_LINKAGE_KEY = "parent_linkage_id"
 
 
 class VHDX(AlignedStream):
@@ -44,7 +50,7 @@ class VHDX(AlignedStream):
     the parent VHDX in the same directory, or the registered absolute directory.
     """
 
-    def __init__(self, fh: BinaryIO | Path | str):
+    def __init__(self, fh: BinaryIO | Path | str, parent: VHDX | None = None):
         if hasattr(fh, "read"):
             name = getattr(fh, "name", None)
             path = Path(name) if name else None
@@ -96,7 +102,16 @@ class VHDX(AlignedStream):
             self.parent_locator = self.metadata.get(PARENT_LOCATOR_GUID)
             if self.parent_locator.type != VHDX_PARENT_LOCATOR_GUID:
                 raise ValueError(f"Unknown parent locator type: {self.parent_locator.type}")
-            self.parent = open_parent(self.path.parent, self.parent_locator.entries)
+            if parent is not None:
+                if parent.path is not None:
+                    # Duplicate the parent with an independent file handle; the
+                    # read paths seek on a shared handle, so reusing the caller's
+                    # instance would corrupt both streams' file positions.
+                    parent = VHDX(parent.path)
+                _verify_parent_linkage(parent, self.parent_locator.entries, self.path)
+                self.parent = parent
+            else:
+                self.parent = open_parent(self.path.parent, self.parent_locator.entries)
 
         bat_entry = self.region_table.get(BAT_REGION_GUID)
         self.bat = BlockAllocationTable(self, bat_entry.file_offset)
@@ -112,7 +127,6 @@ class VHDX(AlignedStream):
             read_size = read_count * self.sector_size
             block, sector_in_block = divmod(sector, self._sectors_per_block)
             bat_entry = self.bat.pb(block)
-
             if bat_entry.state == c_vhdx.PAYLOAD_BLOCK_NOT_PRESENT:
                 # The block is not present in this file
                 # If we have a parent, read it from there, otherwise keep it empty
@@ -144,11 +158,15 @@ class VHDX(AlignedStream):
                 block_in_chunk = block % self._chunk_ratio
                 sector_in_chunk = (block_in_chunk * self._sectors_per_block) + sector_in_block
 
-                byte_idx, bit_idx = divmod(sector_in_chunk, 8)
-                # Seek into the bitmap to where we are relative in the cluster
-                self.fh.seek((sector_bitmap_entry.file_offset_mb * MB) + byte_idx)
-                # Read the bitmap for the amount of sectors we're interested in, rounded up
-                sector_bitmap = self.fh.read((read_count + 8 - 1) // 8)
+                # The bitmap is packed one bit per sector; load the full byte range
+                # covering the requested sectors, starting at the byte holding the
+                # first sector so bit index zero matches the first requested sector.
+                # This is read before any payload data so later payload seeks on the
+                # shared file handle cannot disturb the bitmap read on a subsequent call.
+                first_byte_idx, bit_idx = divmod(sector_in_chunk, 8)
+                bitmap_byte_count = (bit_idx + read_count + 7) // 8
+                self.fh.seek((sector_bitmap_entry.file_offset_mb * MB) + first_byte_idx)
+                sector_bitmap = self.fh.read(bitmap_byte_count)
 
                 # Calculate runs from the bitmap and read from the correct source
                 relative_sector = 0
@@ -291,30 +309,76 @@ class MetadataTable:
 
 
 def _iter_partial_runs(bitmap: bytes, start_idx: int, length: int) -> Iterator[tuple[int, int]]:
-    current_type = (bitmap[0] & (1 << start_idx)) >> start_idx
+    """Yield ``(run_type, run_count)`` runs for ``length`` sectors in a bitmap.
+
+    The first byte of ``bitmap`` is inspected starting at bit ``start_idx``; all
+    subsequent bytes are inspected from bit zero. A set bit represents a sector
+    present in the differencing disk, an unset bit a sector inherited from the
+    parent.
+    """
+    if length <= 0:
+        return
+
+    current_type = (bitmap[0] >> start_idx) & 1
     current_count = 0
 
-    for byte in bitmap:
-        if (current_type, byte) == (0, 0) or (current_type, byte) == (1, 0xFF):
-            max_count = min(length, 8 - start_idx)
-            current_count += max_count
-            length -= max_count
-            start_idx = 0
-        else:
-            for bit_idx in range(start_idx, min(length, 8)):
-                sector_type = (byte & (1 << bit_idx)) >> bit_idx
+    for byte_idx, byte in enumerate(bitmap):
+        first_bit = start_idx if byte_idx == 0 else 0
+        for bit_idx in range(first_bit, 8):
+            sector_type = (byte >> bit_idx) & 1
+            if sector_type == current_type:
+                current_count += 1
+            else:
+                yield (current_type, current_count)
+                current_type = sector_type
+                current_count = 1
 
-                if sector_type == current_type:
-                    current_count += 1
-                else:
+            length -= 1
+            if length == 0:
+                if current_count:
                     yield (current_type, current_count)
-                    current_type = sector_type
-                    current_count = 1
-
-                length -= 1
+                return
 
     if current_count:
         yield (current_type, current_count)
+
+
+def _verify_parent_linkage(parent: VHDX, locator: dict[str, str], child_path: Path | None) -> None:
+    """Verify that ``parent`` is the disk registered in the child's parent locator.
+
+    The primary check compares the parent's virtual disk id against the
+    ``parent_linkage_id`` recorded in the locator. Older differencing disks may not
+    have that key, in which case the registered file name is used as a fallback.
+    """
+    registered_id = locator.get(PARENT_LINKAGE_KEY)
+    if registered_id is not None:
+        try:
+            registered_uuid = UUID(registered_id)
+        except ValueError:
+            registered_uuid = None
+        if registered_uuid is not None and registered_uuid != parent.id:
+            raise VHDXRebaseError(
+                f"Parent identity mismatch for differencing disk {_describe_path(child_path)}: "
+                f"locator registers parent with virtual disk id {registered_uuid} but "
+                f"{_describe_path(parent.path)} has virtual disk id {parent.id}"
+            )
+        return
+
+    registered_name = locator.get("relative_path")
+    if (
+        registered_name is not None
+        and parent.path is not None
+        and Path(registered_name.replace("\\", "/")).name != parent.path.name
+    ):
+        raise VHDXRebaseError(
+            f"Parent identity mismatch for differencing disk {_describe_path(child_path)}: "
+            f"locator registers parent file {registered_name!r} but "
+            f"{_describe_path(parent.path)} was provided"
+        )
+
+
+def _describe_path(path: Path | None) -> str:
+    return str(path) if path is not None else "<file-like object>"
 
 
 def open_parent(path: Path, locator: dict[str, str]) -> VHDX:
@@ -322,6 +386,455 @@ def open_parent(path: Path, locator: dict[str, str]) -> VHDX:
         filepath = path.joinpath(locator["relative_path"].replace("\\", "/"))
         if not filepath.exists():
             filepath = path.joinpath("/" + locator["absolute_win32_path"].replace("\\", "/"))
-        return VHDX(filepath)
+        parent = VHDX(filepath)
+        _verify_parent_linkage(parent, locator, None)
+    except VHDXRebaseError:
+        raise
     except Exception as e:
         raise IOError(f"Failed to open parent disk with locator {locator} from path {path}: {e}")
+    else:
+        return parent
+
+
+# ---------------------------------------------------------------------------
+# VHDX differencing disk rebasing
+# ---------------------------------------------------------------------------
+
+# Output differencing disks use the smallest block size allowed by the VHDX
+# specification. This keeps the amount of payload data that has to travel with
+# the differencing disk small.
+REBASE_BLOCK_SIZE: Final = 1 * MB
+
+# CRC-32C (Castagnoli), the checksum algorithm used by the VHDX format.
+_CRC32C_POLY = 0x82F63B78
+_CRC32C_TABLE = []
+for _crc_i in range(256):
+    _crc = _crc_i
+    for _ in range(8):
+        _crc = (_crc >> 1) ^ _CRC32C_POLY if _crc & 1 else _crc >> 1
+    _CRC32C_TABLE.append(_crc)
+del _crc_i, _crc, _
+
+
+def _crc32c(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc = _CRC32C_TABLE[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+    return crc ^ 0xFFFFFFFF
+
+
+def _is_range_readable(fh: BinaryIO, offset: int, length: int) -> bool:
+    """Check that a full byte range can be read from a regular file handle."""
+    if length <= 0:
+        return True
+    fh.seek(offset)
+    return len(fh.read(length)) == length
+
+
+def _label(path: Path, label: str) -> str:
+    return f"{label} ({path})"
+
+
+def _open_for_rebase(path: Path | str, label: str) -> VHDX:
+    """Open a VHDX for a rebase operation, tagging any error with the input path."""
+    path = Path(path)
+    try:
+        return VHDX(path)
+    except VHDXRebaseError:
+        raise
+    except Exception as e:
+        raise VHDXRebaseError(f"Failed to decode {label} ({path}): {e}") from e
+
+
+def _validate_vhdx(vhdx: VHDX, label: str, expect_parent: bool) -> None:
+    """Fully validate a rebasing input, including every referenced on-disk region.
+
+    All validation happens before the output file is created, so a corrupt input
+    never results in a partially written result.
+    """
+    name = _label(vhdx.path, label)
+    fh = vhdx.fh
+    file_size = fh.seek(0, os.SEEK_END)
+
+    if vhdx.header.signature != b"head":
+        raise VHDXRebaseError(f"Invalid VHDX header signature in {name}")
+    if vhdx.header.log_guid != b"\x00" * 16 or vhdx.header.log_length != 0:
+        raise VHDXRebaseError(f"{name} contains a pending log replay, which is not supported")
+    if vhdx.sector_size != 512:
+        raise VHDXRebaseError(f"{name} does not use a 512 byte logical sector size")
+    if vhdx.has_parent != expect_parent:
+        if expect_parent:
+            raise VHDXRebaseError(f"{name} is not a differencing VHDX")
+        raise VHDXRebaseError(f"{name} must be a VHDX without a parent")
+
+    for region_table in vhdx.region_tables:
+        if region_table.header.signature != b"regi":
+            raise VHDXRebaseError(f"Invalid region table signature in {name}")
+        for entry in region_table.entries:
+            end = entry.file_offset + entry.length
+            if entry.file_offset >= file_size or end > file_size:
+                raise VHDXRebaseError(
+                    f"Region reference in {name} extends beyond the file: "
+                    f"offset 0x{entry.file_offset:x} length 0x{entry.length:x}, file size 0x{file_size:x}"
+                )
+
+    metadata_entry = vhdx.region_table.get(METADATA_REGION_GUID)
+    metadata_end = metadata_entry.file_offset + metadata_entry.length
+    if metadata_end > file_size:
+        raise VHDXRebaseError(f"Metadata region in {name} extends beyond the file")
+    if vhdx.has_parent:
+        locator = vhdx.parent_locator
+        # Locator key/value offsets are relative to the start of the locator itself.
+        metadata_start = metadata_entry.file_offset
+        metadata_end = metadata_entry.file_offset + metadata_entry.length
+        for entry in locator._entries:
+            for offset, length in (
+                (entry.key_offset, entry.key_length),
+                (entry.value_offset, entry.value_length),
+            ):
+                absolute_end = locator.offset + offset + length
+                if absolute_end > metadata_end or locator.offset + offset < metadata_start:
+                    raise VHDXRebaseError(f"Parent locator entry in {name} references data outside the metadata region")
+                if absolute_end > file_size:
+                    raise VHDXRebaseError(f"Parent locator entry in {name} references data beyond the file")
+
+    bat_entry = vhdx.region_table.get(BAT_REGION_GUID)
+    if bat_entry.file_offset + vhdx.bat.entry_count * 8 > bat_entry.file_offset + bat_entry.length:
+        raise VHDXRebaseError(f"Block allocation table in {name} is truncated")
+    if bat_entry.file_offset + bat_entry.length > file_size:
+        raise VHDXRebaseError(f"Block allocation table in {name} extends beyond the file")
+
+    valid_payload_states = {
+        c_vhdx.PAYLOAD_BLOCK_NOT_PRESENT,
+        c_vhdx.PAYLOAD_BLOCK_UNDEFINED,
+        c_vhdx.PAYLOAD_BLOCK_ZERO,
+        c_vhdx.PAYLOAD_BLOCK_UNMAPPED,
+        c_vhdx.PAYLOAD_BLOCK_FULLY_PRESENT,
+        c_vhdx.PAYLOAD_BLOCK_PARTIALLY_PRESENT,
+    }
+
+    for block in range(vhdx.bat._pb_count):
+        entry = vhdx.bat.pb(block)
+        if entry.state not in valid_payload_states:
+            raise VHDXRebaseError(f"Invalid payload block state {entry.state} in {name}")
+
+        if entry.state == c_vhdx.PAYLOAD_BLOCK_FULLY_PRESENT:
+            start = entry.file_offset_mb * MB
+            if start % MB:
+                raise VHDXRebaseError(f"Payload block in {name} is not aligned on a megabyte boundary")
+            if start + vhdx.block_size > file_size or not _is_range_readable(fh, start, vhdx.block_size):
+                raise VHDXRebaseError(
+                    f"Payload block {block} in {name} references data beyond the file: "
+                    f"offset 0x{start:x}, file size 0x{file_size:x}"
+                )
+
+        elif entry.state == c_vhdx.PAYLOAD_BLOCK_PARTIALLY_PRESENT:
+            start = entry.file_offset_mb * MB
+            if start % MB or start + vhdx.block_size > file_size:
+                raise VHDXRebaseError(f"Partial payload block {block} in {name} references data beyond the file")
+            if not _is_range_readable(fh, start, vhdx.block_size):
+                raise VHDXRebaseError(f"Partial payload block {block} in {name} is truncated")
+
+            bitmap_entry = vhdx.bat.sb(block)
+            if bitmap_entry.state != c_vhdx.SB_BLOCK_PRESENT:
+                raise VHDXRebaseError(f"Partial payload block {block} in {name} has no present sector bitmap entry")
+            bitmap_start = bitmap_entry.file_offset_mb * MB
+            # A sector bitmap covers one full chunk of blocks.
+            bitmap_length = min(
+                vhdx._chunk_ratio,
+                vhdx.bat._pb_count - (block // vhdx._chunk_ratio) * vhdx._chunk_ratio,
+            ) * (vhdx._sectors_per_block // 8)
+            if bitmap_start % MB or bitmap_start + bitmap_length > file_size:
+                raise VHDXRebaseError(f"Sector bitmap for block {block} in {name} references data beyond the file")
+            fh.seek(bitmap_start)
+            bitmap = fh.read(bitmap_length)
+            if len(bitmap) != bitmap_length:
+                raise VHDXRebaseError(f"Sector bitmap for block {block} in {name} is truncated")
+
+
+def rebase_vhdx(
+    old_child: Path | str,
+    old_parent: Path | str,
+    new_parent: Path | str,
+    output: Path | str,
+) -> Path:
+    """Rebase a differencing VHDX onto a replacement parent VHDX.
+
+    The resulting differencing disk preserves every byte visible through the
+    ``old_child`` -> ``old_parent`` chain, but resolves its data against
+    ``new_parent`` instead. The three input files are opened read-only and are
+    never modified. The output is written atomically: it is only created at
+    ``output`` after all inputs have been decoded and validated, so a failure
+    leaves no partial result behind and a later call in the same process can
+    still succeed.
+
+    Args:
+        old_child: The differencing VHDX that currently depends on ``old_parent``.
+        old_parent: The parentless VHDX registered as the parent of ``old_child``.
+        new_parent: The parentless VHDX that should back the resulting disk.
+        output: A path that does not yet exist; the rebase result is written here.
+
+    Returns:
+        The path of the newly created differencing VHDX.
+    """
+    old_child_path = Path(old_child)
+    old_parent_path = Path(old_parent)
+    new_parent_path = Path(new_parent)
+    output_path = Path(output)
+
+    if not old_child_path.is_file():
+        raise VHDXRebaseError(f"Old differencing disk does not exist: {old_child_path}")
+    if not old_parent_path.is_file():
+        raise VHDXRebaseError(f"Original parent disk does not exist: {old_parent_path}")
+    if not new_parent_path.is_file():
+        raise VHDXRebaseError(f"New parent disk does not exist: {new_parent_path}")
+    if output_path.exists():
+        raise VHDXRebaseError(f"Output path already exists: {output_path}")
+
+    original_parent = _open_for_rebase(old_parent_path, "original parent disk")
+    _validate_vhdx(original_parent, "original parent disk", expect_parent=False)
+
+    new_base = _open_for_rebase(new_parent_path, "new parent disk")
+    _validate_vhdx(new_base, "new parent disk", expect_parent=False)
+
+    # Opening the child with an explicit parent also verifies that the provided
+    # original parent matches the identity registered in the child's locator. The
+    # constructor opens a private handle for the parent.
+    try:
+        child = VHDX(old_child_path, parent=original_parent)
+    except VHDXRebaseError:
+        raise
+    except Exception as e:
+        raise VHDXRebaseError(f"Failed to decode old differencing disk ({old_child_path}): {e}") from e
+    _validate_vhdx(child, "old differencing disk", expect_parent=True)
+
+    if child.sector_size != original_parent.sector_size or child.sector_size != new_base.sector_size:
+        raise VHDXRebaseError("The three input VHDX files do not share the same logical sector size")
+    if child.size != original_parent.size or child.size != new_base.size:
+        raise VHDXRebaseError("The three input VHDX files do not have the same virtual size")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{output_path.name}.", suffix=".tmp", dir=output_path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "w+b") as tmp_fh:
+            _write_rebased_vhdx(tmp_fh, child, new_base, new_parent_path.name)
+            tmp_fh.flush()
+            os.fsync(tmp_fh.fileno())
+        tmp_path.replace(output_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    return output_path
+
+
+def _write_rebased_vhdx(fh: BinaryIO, child: VHDX, new_base: VHDX, new_parent_name: str) -> None:
+    """Encode the rebased differencing disk into an open file handle."""
+    block_size = REBASE_BLOCK_SIZE
+    sector_size = child.sector_size
+    virtual_size = child.size
+    block_count = (virtual_size + block_size - 1) // block_size
+    chunk_ratio = ((2**23) * sector_size) // block_size
+    sb_count = (block_count + chunk_ratio - 1) // chunk_ratio
+    bat_entry_count = sb_count * (chunk_ratio + 1)
+
+    # Fixed on-disk layout: all structures up to and including the BAT occupy the
+    # first three megabytes, payload blocks are allocated afterwards on 1 MiB
+    # boundaries.
+    file_identifier_offset = 0
+    header_offset = 1 * ALIGNMENT
+    region_table_offset = 3 * ALIGNMENT
+    metadata_offset = 1 * MB
+    bat_offset = 2 * MB
+    first_payload_offset = 3 * MB
+
+    # File identifier
+    fh.seek(file_identifier_offset)
+    fh.write(c_vhdx.file_identifier(signature=b"vhdxfile").dumps())
+    fh.write(b"\x00" * (ALIGNMENT - fh.tell()))
+
+    # Header (only the first header slot is active)
+    header = c_vhdx.header(
+        signature=b"head",
+        checksum=0,
+        sequence_number=1,
+        file_write_guid=uuid.uuid4().bytes_le,
+        data_write_guid=uuid.uuid4().bytes_le,
+        log_guid=b"\x00" * 16,
+        log_version=0,
+        version=1,
+        log_length=0,
+        log_offset=0,
+    )
+    header_data = header.dumps()
+    checksum = _crc32c(header_data + b"\x00" * (ALIGNMENT - len(header_data)))
+    header.checksum = checksum
+    fh.seek(header_offset)
+    fh.write(header.dumps())
+    fh.write(b"\x00" * (ALIGNMENT - len(header_data)))
+    # The second header slot stays inactive (zeroed).
+    fh.write(b"\x00" * ALIGNMENT)
+
+    # Metadata region: build its contents first so the length is known.
+    metadata_blob = _build_metadata(virtual_size, block_size, new_base.id, new_parent_name)
+    metadata_length = len(metadata_blob)
+
+    region_entries = [
+        c_vhdx.region_table_entry(
+            guid=METADATA_REGION_GUID.bytes_le,
+            file_offset=metadata_offset,
+            length=max(metadata_length, ALIGNMENT),
+            required=1,
+        ),
+        c_vhdx.region_table_entry(
+            guid=BAT_REGION_GUID.bytes_le,
+            file_offset=bat_offset,
+            length=1 * MB,
+            required=1,
+        ),
+    ]
+    region_table = c_vhdx.region_table_header(signature=b"regi", checksum=0, entry_count=len(region_entries))
+    region_blob = region_table.dumps() + b"".join(entry.dumps() for entry in region_entries)
+    region_blob += b"\x00" * (ALIGNMENT - len(region_blob))
+    region_checksum = _crc32c(region_blob)
+    region_table.checksum = region_checksum
+    region_blob = region_table.dumps() + b"".join(entry.dumps() for entry in region_entries)
+    region_blob += b"\x00" * (ALIGNMENT - len(region_blob))
+
+    fh.seek(region_table_offset)
+    fh.write(region_blob)
+    # The second region table slot is an identical copy.
+    fh.write(region_blob)
+
+    fh.seek(metadata_offset)
+    fh.write(metadata_blob)
+    fh.write(b"\x00" * (max(metadata_length, ALIGNMENT) - metadata_length))
+
+    # Compare the visible bytes of the old chain against the new parent one block
+    # at a time and allocate payload blocks only where they differ.
+    bat_entries: dict[int, c_vhdx.bat_entry] = {}
+    next_payload_offset = first_payload_offset
+    for block in range(block_count):
+        block_offset = block * block_size
+        read_length = min(block_size, virtual_size - block_offset)
+
+        child.seek(block_offset)
+        old_data = child.read(read_length)
+        new_base.seek(block_offset)
+        new_data = new_base.read(read_length)
+        if old_data == new_data:
+            # Everything the old chain shows here is already provided by the new parent.
+            continue
+
+        if not any(old_data):
+            # The old chain explicitly shows zeros; PAYLOAD_BLOCK_ZERO needs no payload.
+            bat_entries[block] = c_vhdx.bat_entry(state=c_vhdx.PAYLOAD_BLOCK_ZERO, file_offset_mb=0)
+            continue
+
+        payload_offset = next_payload_offset
+        next_payload_offset += 1 * MB
+        fh.seek(payload_offset)
+        fh.write(old_data)
+        if read_length < block_size:
+            fh.write(b"\x00" * (block_size - read_length))
+        bat_entries[block] = c_vhdx.bat_entry(
+            state=c_vhdx.PAYLOAD_BLOCK_FULLY_PRESENT,
+            file_offset_mb=payload_offset // MB,
+        )
+
+    # Encode the BAT, interleaving sector bitmap slots (all unused because the
+    # output only contains zero and fully present blocks).
+    fh.seek(bat_offset)
+    written = 0
+    for index in range(bat_entry_count):
+        block = index - (index // (chunk_ratio + 1))
+        is_sb_slot = index % (chunk_ratio + 1) == chunk_ratio
+        if is_sb_slot:
+            entry = c_vhdx.bat_entry(state=c_vhdx.SB_BLOCK_NOT_PRESENT, file_offset_mb=0)
+        else:
+            entry = bat_entries.get(block, c_vhdx.bat_entry(state=c_vhdx.PAYLOAD_BLOCK_NOT_PRESENT))
+        fh.write(entry.dumps())
+        written += 8
+    fh.write(b"\x00" * (1 * MB - written))
+
+
+def _build_metadata(virtual_size: int, block_size: int, parent_id: UUID, parent_name: str) -> bytes:
+    """Build the metadata region of a differencing VHDX, including the locator."""
+    entry_header_size = len(c_vhdx.metadata_table_header().dumps())
+
+    # Parent locator key/value pairs, encoded as UTF-16-LE without trailing NULs
+    # so the existing ParentLocator parser round-trips them cleanly.
+    locator_pairs = [
+        ("relative_path", parent_name),
+        ("absolute_win32_path", f"\\?\\C:\\{parent_name}"),
+        (PARENT_LINKAGE_KEY, str(parent_id)),
+    ]
+    locator_kv = b""
+    locator_entries = []
+    # Key/value offsets are relative to the start of the whole parent locator, so
+    # account for its header and entry table.
+    locator_prefix_size = len(c_vhdx.parent_locator_header().dumps())
+    locator_prefix_size += len(locator_pairs) * len(c_vhdx.parent_locator_entry().dumps())
+    for key, value in locator_pairs:
+        key_data = key.encode("utf-16-le")
+        value_data = value.encode("utf-16-le")
+        key_offset = locator_prefix_size + len(locator_kv)
+        locator_kv += key_data
+        value_offset = locator_prefix_size + len(locator_kv)
+        locator_kv += value_data
+        locator_entries.append(
+            c_vhdx.parent_locator_entry(
+                key_offset=key_offset,
+                value_offset=value_offset,
+                key_length=len(key_data),
+                value_length=len(value_data),
+            )
+        )
+
+    locator_header = c_vhdx.parent_locator_header(
+        locator_type=VHDX_PARENT_LOCATOR_GUID.bytes_le,
+        reserved=0,
+        key_value_count=len(locator_entries),
+    )
+    locator_blob = locator_header.dumps() + b"".join(entry.dumps() for entry in locator_entries) + locator_kv
+
+    file_parameters = c_vhdx.file_parameters(block_size=block_size, has_parent=1)
+    virtual_disk_id = c_vhdx.virtual_disk_id(virtual_disk_id=uuid.uuid4().bytes_le)
+    logical_sector_size = c_vhdx.logical_sector_size(512)
+    physical_sector_size = c_vhdx.physical_sector_size(4096)
+    size_item = c_vhdx.virtual_disk_size(virtual_size)
+
+    items = [
+        (FILE_PARAMETERS_GUID, file_parameters.dumps(), True),
+        (VIRTUAL_DISK_SIZE_GUID, size_item.dumps(), True),
+        (VIRTUAL_DISK_ID_GUID, virtual_disk_id.dumps(), True),
+        (LOGICAL_SECTOR_SIZE_GUID, logical_sector_size.dumps(), True),
+        (PHYSICAL_SECTOR_SIZE_GUID, physical_sector_size.dumps(), True),
+        (PARENT_LOCATOR_GUID, locator_blob, False),
+    ]
+
+    cursor = entry_header_size + len(items) * len(c_vhdx.metadata_table_entry().dumps())
+    table_entries = []
+    item_blobs = []
+    for item_guid, item_data, is_required in items:
+        if cursor % 8:
+            padding = 8 - (cursor % 8)
+            item_blobs.append(b"\x00" * padding)
+            cursor += padding
+        table_entries.append(
+            c_vhdx.metadata_table_entry(
+                item_id=item_guid.bytes_le,
+                offset=cursor,
+                length=len(item_data),
+                is_user=0,
+                is_virtual_disk=1,
+                is_required=1 if is_required else 0,
+            )
+        )
+        item_blobs.append(item_data)
+        cursor += len(item_data)
+
+    table_header = c_vhdx.metadata_table_header(signature=b"metadata", entry_count=len(table_entries))
+    return table_header.dumps() + b"".join(entry.dumps() for entry in table_entries) + b"".join(item_blobs)
