@@ -78,6 +78,12 @@ class VHDX(AlignedStream):
         if self.header.signature != b"head":
             raise InvalidSignature(f"Invalid header signature: {self.header.signature}")
 
+        if self.header.log_guid != b"\x00" * 16:
+            raise InvalidVirtualDisk(
+                f"VHDX {_describe_path(path)} has a pending metadata log replay "
+                f"(log_guid={UUID(bytes_le=self.header.log_guid)}); replay it before opening"
+            )
+
         region_table1 = RegionTable(fh, 3 * ALIGNMENT)
         region_table2 = RegionTable(fh, 4 * ALIGNMENT)
 
